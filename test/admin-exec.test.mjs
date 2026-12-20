@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,9 +12,13 @@ import {
 	auditRecord,
 	buildDriver,
 	formatAuditEntry,
+	isSudoAuthFailure,
 	isUserCancel,
 	macosElevationScript,
 	parseAuditLog,
+	redactSecret,
+	runSudoWithPassword,
+	sanitizeDisplayText,
 } from "../src/elevate.mjs";
 
 /** Set up one call's directory: the user's command plus the driver. */
@@ -220,4 +225,140 @@ test("skips blank and half-written lines instead of failing", () => {
 		parseAuditLog(`\n${good}\n{"ts":"T","comm`, 5).map((entry) => entry.command),
 		["id"],
 	);
+});
+
+test("driver pins safe PATH for internals while preserving caller PATH and detaching stdin for cmd.sh", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-admin-sec-"));
+	try {
+		const fakeBin = join(dir, "fakebin");
+		execFileSync("/bin/mkdir", ["-p", fakeBin]);
+		// Poison pgrep/kill/sleep in caller PATH; driver internals must ignore them.
+		for (const name of ["pgrep", "kill", "sleep"]) {
+			writeFileSync(join(fakeBin, name), "#!/bin/sh\necho HIJACKED >&2\nexit 99\n", { mode: 0o700 });
+		}
+		writeFileSync(
+			join(dir, "cmd.sh"),
+			'printf "stdin=[%s]\\n" "$(cat)"\nprintf "path=%s\\n" "$PATH"\n',
+			{ mode: 0o600 },
+		);
+		const driver = buildDriver(dir, { timeoutSeconds: 10 });
+		assert.match(driver, /\/usr\/bin\/pgrep/);
+		assert.match(driver, /\/bin\/kill/);
+		assert.match(driver, /\/bin\/sleep/);
+		assert.match(driver, /< \/dev\/null/);
+		writeFileSync(join(dir, "driver.sh"), driver, { mode: 0o700 });
+
+		const child = execFileSync("/bin/sh", [join(dir, "driver.sh")], {
+			encoding: "utf8",
+			input: "TOPSECRET\n",
+			env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` },
+		});
+		void child;
+		const out = readFileSync(join(dir, "out"), "utf8");
+		assert.match(out, /stdin=\[\]/);
+		assert.ok(!out.includes("TOPSECRET"), "cmd.sh must not read stdin");
+		assert.ok(!out.includes("HIJACKED"), "driver internals must not invoke caller PATH binaries");
+		assert.ok(out.includes(fakeBin), "cmd.sh should still inherit the caller PATH");
+		assert.equal(readFileSync(join(dir, "exit"), "utf8").trim(), "0");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("runSudoWithPassword sends the password once on stdin with EOF and never in argv", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-admin-sudo-"));
+	const secret = "s3cr3t-pa$$word";
+	try {
+		const mockSudo = join(dir, "mock-sudo.sh");
+		const target = join(dir, "target.sh");
+		const seenArgs = join(dir, "args");
+		const seenStdin = join(dir, "stdin");
+		writeFileSync(
+			mockSudo,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${seenArgs}'\ncat > '${seenStdin}'\nexit 0\n`,
+			{ mode: 0o700 },
+		);
+		writeFileSync(target, "echo ok\n", { mode: 0o700 });
+
+		const result = await runSudoWithPassword(target, secret, { sudoBin: mockSudo, timeoutMs: 5000 });
+		assert.equal(result.code, 0);
+		assert.equal(result.killed, false);
+
+		const args = readFileSync(seenArgs, "utf8").trim().split("\n");
+		assert.deepEqual(args, ["-S", "-p", "", "-k", "--", "/bin/sh", target]);
+		assert.ok(!args.join(" ").includes(secret), "password must never appear in argv");
+		assert.equal(readFileSync(seenStdin, "utf8"), `${secret}\n`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("runSudoWithPassword handles early exit without EPIPE crash and respects AbortSignal", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-admin-epipe-"));
+	try {
+		const quickExit = join(dir, "exit-fast.sh");
+		writeFileSync(quickExit, "#!/bin/sh\necho 'Sorry, try again.' >&2\nexit 1\n", { mode: 0o700 });
+		const failed = await runSudoWithPassword(quickExit, "wrong-password", {
+			sudoBin: quickExit,
+			timeoutMs: 5000,
+		});
+		assert.equal(failed.code, 1);
+		assert.equal(isSudoAuthFailure(failed.stderr, failed.code), true);
+
+		const controller = new AbortController();
+		controller.abort();
+		const aborted = await runSudoWithPassword(quickExit, "pw", {
+			sudoBin: quickExit,
+			signal: controller.signal,
+		});
+		assert.equal(aborted.killed, true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("isSudoAuthFailure detects rejection messages and ignores success or unrelated errors", () => {
+	assert.equal(isSudoAuthFailure("Sorry, try again.\nsudo: 1 incorrect password attempt", 1), true);
+	assert.equal(isSudoAuthFailure("sudo: a password is required", 1), true);
+	assert.equal(isSudoAuthFailure("Sorry, try again.", 0), false);
+	assert.equal(isSudoAuthFailure("ls: /nope: No such file or directory", 1), false);
+});
+
+test("redactSecret scrubs literal secrets >= 4 chars without regex injection", () => {
+	assert.equal(redactSecret("err: p[a]ss+word! and p[a]ss+word!", "p[a]ss+word!"), "err: [REDACTED] and [REDACTED]");
+	assert.equal(redactSecret("err: mysecret", " mysecret "), "err: [REDACTED]");
+	assert.equal(redactSecret("abc def", "abc"), "abc def");
+	assert.equal(redactSecret("", "secret"), "");
+});
+
+test("sanitizeDisplayText escapes ANSI, BiDi, and control characters while keeping newlines and tabs", () => {
+	const safe = sanitizeDisplayText("echo ok\u202E; rm -rf /\u001B[31m\x07\n\tline2");
+	assert.equal(safe.modified, true);
+	assert.equal(safe.text, "echo ok[BIDI:U+202E]; rm -rf /[ANSI][CTRL:0x07]\n\tline2");
+	assert.deepEqual(sanitizeDisplayText("id -u\n\techo ok"), { text: "id -u\n\techo ok", modified: false });
+});
+
+test("auditRecord stores authMethod and drops unknown properties such as passwords", () => {
+	const entry = auditRecord("id", "check", "ran", {
+		exitCode: 0,
+		durationMs: 500,
+		authMethod: "sudo-stdin",
+		password: "never-store-this",
+		ts: "T",
+	});
+	assert.equal(entry.authMethod, "sudo-stdin");
+	assert.equal("password" in entry, false);
+	assert.equal(formatAuditEntry(entry), "T  exit 0 [sudo-stdin] 0.5s  id\n    check");
+	assert.equal(
+		formatAuditEntry(auditRecord("id", "bad pw", "auth_failed", { authMethod: "sudo-stdin", ts: "T" })),
+		"T  auth_failed [sudo-stdin]  id\n    bad pw",
+	);
+});
+
+test("web/admin-exec.ts is self-contained erasable TypeScript with no innerHTML or imports", () => {
+	const source = readFileSync(new URL("../web/admin-exec.ts", import.meta.url), "utf8");
+	assert.doesNotMatch(source, /^\s*import\s/m);
+	assert.doesNotMatch(source, /\binnerHTML\b|\bouterHTML\b|\bdocument\.write\b/);
+	const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+	assert.match(stripped, /export default function adminExecCard/);
 });

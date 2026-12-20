@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Pi Web ADR 0008 web card (`web/admin-exec.ts`) registered via `pi-web/v1/tool-card` and `pi-web/v1/claim-ui`, with **Authorize on Mac**, **Use Password**, and **Decline**.
+- Remote one-shot password authentication (`runSudoWithPassword`) via `/usr/bin/sudo -S -p "" -k -- /bin/sh <driver>` with stdin EOF, single-attempt auth failure detection (`isSudoAuthFailure`, audit outcome `auth_failed`), and no password caching.
+- Server-side kill switch `PI_ADMIN_EXEC_DISABLE_REMOTE_PASSWORD=1` to disable remote password entry.
+- Self-contained TUI approval fallback (`y`/`Enter` for OS dialog, `p` for masked password input, `n`/`Esc` to decline).
+- Display spoofing protection (`sanitizeDisplayText` escapes ANSI, Unicode BiDi, and non-printable control characters; full unwrapped command display with line/byte counts; strict `textContent` rendering).
+- Defensive literal secret redaction (`redactSecret`) on returned output/stderr.
+- `authMethod` field (`osascript` or `sudo-stdin`) recorded in the audit log (never credentials).
+
+### Security
+- Driver internals now pin `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and use absolute paths (`/usr/bin/pgrep`, `/bin/kill`, `/bin/sleep`) so caller `PATH` cannot hijack root watchdog commands; `cmd.sh` keeps caller `PATH` with stdin detached (`< /dev/null`).
+- Audit log ensures parent dir `0700` and file `0600` on every write, and drops unknown fields.
+
 ## 0.2.1 — 2026-10-28
 
 Fixes for the failure modes found while auditing timeouts and error reporting.
