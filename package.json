@@ -1,6 +1,6 @@
 {
   "name": "pi-admin-exec",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Run privileged commands from any Pi session, including RPC/pi-web, by delegating authentication to the operating system's own dialog",
   "type": "module",
   "license": "MIT",

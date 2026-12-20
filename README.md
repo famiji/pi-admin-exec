@@ -45,7 +45,7 @@ pi install git:github.com/famiji/pi-admin-exec
 Pin a release instead of following the default branch:
 
 ```bash
-pi install git:github.com/famiji/pi-admin-exec@v0.2.1
+pi install git:github.com/famiji/pi-admin-exec@v0.3.0
 ```
 
 A full URL or a local clone works as well — `pi install

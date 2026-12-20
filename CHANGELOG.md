@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-20
 
 ### Added
 - Pi Web ADR 0008 web card (`web/admin-exec.ts`) registered via `pi-web/v1/tool-card` and `pi-web/v1/claim-ui`, with **Authorize on Mac**, **Use Password**, and **Decline**.
